@@ -27,6 +27,8 @@
 
 from microbit import i2c, sleep
 
+# If use IPST-WIFI, uncomment the under this line and comment the above line
+# from machine import *
 
 # ---------------------------
 # Public constants (enums)
@@ -441,12 +443,24 @@ class iKB1z:
             self.__write_u16be((0x21 << 8) | spd)
             self.__write_u16be((0x22 << 8) | 0)
 
-    def MotorStop(self):
+    def MotorStop(self, ch):
         """
         Stop both motors (AO block in MakeCode).
         Protocol: write (0x23<<8) | 0
         """
-        self.__write_u16be((0x23 << 8) | 0)
+        if ch == M1 or ch == 1:
+            self.__write_u16be((M1 << 8) | 0)
+        if ch == M2 or ch == 2:
+            self.__write_u16be((M2 << 8) | 0)
+        if ch == M3 or ch == 3:
+            self.__write_u16be((M3 << 8) | 0)
+        if ch == M4 or ch == 4:
+            self.__write_u16be((M4 << 8) | 0)
+        if ch == M12 or ch == 12:
+            self.__write_u16be((M12 << 8) | 0)
+        if ch == M_ALL:
+            self.__write_u16be((M_ALL << 8) | 0)
+        
 
     def SerialAvailable(self):
         """
