@@ -55,7 +55,7 @@ display.show(Image.TRIANGLE)
 kb.Spin(SPIN_RIGHT, 50)
 sleep(500)
 
-kb.MotorStop()
+kb.MotorStop(M_ALL)
 sleep(500)
 
 # ---------------------------
