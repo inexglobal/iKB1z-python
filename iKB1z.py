@@ -123,7 +123,7 @@ class iKB1z:
         #     pass
 
     # ---------------------------
-    # Private helpers
+    # Private helpers (internal utilities; not part of the public API)
     # ---------------------------
     def __clamp(self, x, lo, hi):
         """Clamp integer x to the inclusive range [lo, hi]."""
@@ -372,6 +372,32 @@ class iKB1z:
         else:
             self.__write_u16be((0x23 << 8) | ((256 - spd) & 0xFF))
 
+    def Motor2(self, direction, speed1, speed2):
+        """
+        Motor dual control (M1 and M2 independently).
+
+        direction:
+          FORWARD (0) or BACKWARD (1)
+        speed1/speed2:
+          0..100 for M1 and M2
+
+        Protocol:
+          Forward :
+            write (0x21<<8) | speed1
+            write (0x22<<8) | speed2
+          Backward:
+            write (0x21<<8) | (256 - speed1)
+            write (0x22<<8) | (256 - speed2)
+        """
+        spd1 = self.__clamp(int(speed1), 0, 100)
+        spd2 = self.__clamp(int(speed2), 0, 100)
+        if int(direction) == FORWARD:
+            self.__write_u16be((0x21 << 8) | (spd1 & 0xFF))
+            self.__write_u16be((0x22 << 8) | (spd2 & 0xFF))
+        else:
+            self.__write_u16be((0x21 << 8) | ((256 - spd1) & 0xFF))
+            self.__write_u16be((0x22 << 8) | ((256 - spd2) & 0xFF))
+
     def Reset(self):
         """
         Reset command (protocol-defined).
@@ -446,8 +472,14 @@ class iKB1z:
 
     def MotorStop(self, ch):
         """
-        Stop both motors (AO block in MakeCode).
-        Protocol: write (0x23<<8) | 0
+        Stop motor(s) by writing speed 0 to the chosen channel.
+
+        Accepts:
+          - M1/M2/M3/M4/M12/M_ALL command bytes
+          - or numeric shortcuts: 1,2,3,4,12
+
+        Protocol:
+          write (channel<<8) | 0
         """
         if ch == M1 or ch == 1:
             self.__write_u16be((M1 << 8) | 0)
@@ -461,7 +493,7 @@ class iKB1z:
             self.__write_u16be((M12 << 8) | 0)
         if ch == M_ALL:
             self.__write_u16be((M_ALL << 8) | 0)
-    
+
     # ---------------------------
     # Public API (short movement helpers)
     # ---------------------------
@@ -506,23 +538,26 @@ class iKB1z:
             sleep(t_sec * 1000)
 
     def tl(self, spd, t_sec=0):
-        """Turn left (arc turn) at spd (%). Optional duration in seconds."""
+        """Turn left (pivot turn) at spd (%). Optional duration in seconds."""
         self.Turn(TURN_LEFT, spd)
         if t_sec > 0:
             sleep(t_sec * 1000)
 
     def tr(self, spd, t_sec=0):
-        """Turn right (arc turn) at spd (%). Optional duration in seconds."""
+        """Turn right (pivot turn) at spd (%). Optional duration in seconds."""
         self.Turn(TURN_RIGHT, spd)
         if t_sec > 0:
             sleep(t_sec * 1000)
 
     def ao(self, t_sec=0):
-        """All stop (stop both motors). Optional wait time in seconds."""
+        """All stop (stop all motors). Optional wait time in seconds."""
         self.MotorStop(M_ALL)
         if t_sec > 0:
             sleep(t_sec * 1000)
 
+    # ---------------------------
+    # Public API (serial bridge helpers)
+    # ---------------------------
     def SerialAvailable(self):
         """
         Query serial RX buffer availability via the board's serial bridge.
@@ -530,7 +565,7 @@ class iKB1z:
         Protocol:
           write 0x0001 (UInt16BE)
           read  UInt8
-          return True if > 0
+          return True if > 0, else False
         """
         if not self.__write_u16be(0x0001):
             return False
@@ -544,6 +579,7 @@ class iKB1z:
         Protocol:
           write 0x0002 (UInt16BE)
           read  UInt8
+          return byte (0..255), or -1 on error
         """
         if not self.__write_u16be(0x0002):
             return -1
@@ -552,6 +588,14 @@ class iKB1z:
     def SetUartBaud(self, baudrate):
         """
         Map baud rate to a small type code used by the serial bridge header (0x04 | type).
+
+        Supported:
+          2400   -> type 0
+          9600   -> type 1
+          57600  -> type 2
+          115200 -> type 3
+
+        Any other value defaults to type 0.
         """
         self.UART_BAUD_TYPE = 0
         if baudrate == 2400:
@@ -577,7 +621,7 @@ class iKB1z:
     #     baud = int(self.UART_BAUD_TYPE) & 0xFF
     #     header = bytes([(0x04 | baud) & 0xFF])
     #
-    #     # Send header
+    #     # Send header (sets UART baud mode on the bridge)
     #     if not self.__write_buf(header, repeat=False):
     #         return False
     #
