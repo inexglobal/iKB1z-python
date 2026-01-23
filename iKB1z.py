@@ -26,20 +26,18 @@
 # - SerialWrite() is currently commented out (disabled)
 import os
 
-board_name = os.uname().machine
-isNRFCPU = false
+__board_name = os.uname().machine
 
-if "micro:bit" in board_name:
-    isNRFCPU = true
+if "micro:bit" in __board_name:
     from microbit import i2c, sleep
 else:
     from machine import I2C
     from time import sleep
-    if "KidBright32" in board_name:
+    if "KidBright32" in __board_name:
         i2c1 = I2C(1, scl=Pin(5), sda=Pin(4), freq=100000)
-    elif "KidMotor V4" in board_name:
+    elif "KidMotor V4" in __board_name:
         i2c1 = I2C(0, scl=Pin(5), sda=Pin(4), freq=100000)
-    elif "Mbits" in board_name:
+    elif "Mbits" in __board_name:
         i2c1 = I2C(0, scl=Pin(21), sda=Pin(22), freq=100000)
     else:
         i2c1 = I2C(0, scl=Pin(22), sda=Pin(21), freq=100000)
@@ -121,6 +119,10 @@ class iKB1z:
         uart_baud:
           - Used only for the (optional) serial bridge commands.
         """
+        if "micro:bit" in __board_name:
+            self.IsMicroBit = True
+        else:
+            self.IsMicroBit = False
         self.ADDR = int(i2c_address)
         self.UART_BAUD_TYPE = 0
         self.SetUartBaud(uart_baud)
@@ -522,7 +524,7 @@ class iKB1z:
         """Move forward at spd (%). Optional duration in seconds."""
         self.Motor(FORWARD, spd)
         if t_sec > 0:
-            if isNRFCPU:
+            if self.IsMicroBit:
                 sleep(t_sec * 1000)
             else:
                 sleep(t_sec)
@@ -531,7 +533,7 @@ class iKB1z:
         """Move forward with independent left/right speeds (%). Optional duration in seconds."""
         self.Motor2(FORWARD, spd1, spd2)
         if t_sec > 0:
-            if isNRFCPU:
+            if self.IsMicroBit:
                 sleep(t_sec * 1000)
             else:
                 sleep(t_sec)
@@ -540,7 +542,7 @@ class iKB1z:
         """Move backward at spd (%). Optional duration in seconds."""
         self.Motor(BACKWARD, spd)
         if t_sec > 0:
-            if isNRFCPU:
+            if self.IsMicroBit:
                 sleep(t_sec * 1000)
             else:
                 sleep(t_sec)
@@ -549,7 +551,7 @@ class iKB1z:
         """Move backward with independent left/right speeds (%). Optional duration in seconds."""
         self.Motor2(BACKWARD, spd1, spd2)
         if t_sec > 0:
-            if isNRFCPU:
+            if self.IsMicroBit:
                 sleep(t_sec * 1000)
             else:
                 sleep(t_sec)
@@ -558,7 +560,7 @@ class iKB1z:
         """Spin left (in-place rotation) at spd (%). Optional duration in seconds."""
         self.Spin(SPIN_LEFT, spd)
         if t_sec > 0:
-            if isNRFCPU:
+            if self.IsMicroBit:
                 sleep(t_sec * 1000)
             else:
                 sleep(t_sec)
@@ -567,7 +569,7 @@ class iKB1z:
         """Spin right (in-place rotation) at spd (%). Optional duration in seconds."""
         self.Spin(SPIN_RIGHT, spd)
         if t_sec > 0:
-            if isNRFCPU:
+            if self.IsMicroBit:
                 sleep(t_sec * 1000)
             else:
                 sleep(t_sec)
@@ -576,7 +578,7 @@ class iKB1z:
         """Turn left (pivot turn) at spd (%). Optional duration in seconds."""
         self.Turn(TURN_LEFT, spd)
         if t_sec > 0:
-            if isNRFCPU:
+            if self.IsMicroBit:
                 sleep(t_sec * 1000)
             else:
                 sleep(t_sec)
@@ -585,7 +587,7 @@ class iKB1z:
         """Turn right (pivot turn) at spd (%). Optional duration in seconds."""
         self.Turn(TURN_RIGHT, spd)
         if t_sec > 0:
-            if isNRFCPU:
+            if self.IsMicroBit:
                 sleep(t_sec * 1000)
             else:
                 sleep(t_sec)
@@ -594,7 +596,7 @@ class iKB1z:
         """All stop (stop all motors). Optional wait time in seconds."""
         self.MotorStop(M_ALL)
         if t_sec > 0:
-            if isNRFCPU:
+            if self.IsMicroBit:
                 sleep(t_sec * 1000)
             else:
                 sleep(t_sec)
