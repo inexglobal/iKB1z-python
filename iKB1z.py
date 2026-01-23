@@ -575,7 +575,7 @@ class iKB1z:
         elif baudrate == 115200:
             self.UART_BAUD_TYPE = 3
 
-    # SerialWrite() remains disabled (commented out)ใ
+    # SerialWrite() remains disabled (commented out)
     # Keep this section as reference if you re-enable it later.
     #
     # def SerialWrite(self, buf, chunk_size=16):
