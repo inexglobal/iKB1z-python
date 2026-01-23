@@ -60,9 +60,6 @@ else:
         # Common ESP32 default: SCL=22, SDA=21
         _raw_i2c = I2C(0, scl=Pin(22), sda=Pin(21), freq=100000)
 
-# If use IPST-WIFI, uncomment the under this line and comment the above line
-# from machine import *
-
 # ---------------------------
 # I2C adapter (unify API)
 # ---------------------------
