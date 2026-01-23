@@ -24,8 +24,25 @@
 # Notes:
 # - SerialAvailable() returns True/False
 # - SerialWrite() is currently commented out (disabled)
+import os
 
-from microbit import i2c, sleep
+board_name = os.uname().machine
+isNRFCPU = false
+
+if "micro:bit" in board_name:
+    isNRFCPU = true
+    from microbit import i2c, sleep
+else:
+    from machine import I2C
+    from time import sleep
+    if "KidBright32" in board_name:
+        i2c1 = I2C(1, scl=Pin(5), sda=Pin(4), freq=100000)
+    elif "KidMotor V4" in board_name:
+        i2c1 = I2C(0, scl=Pin(5), sda=Pin(4), freq=100000)
+    elif "Mbits" in board_name:
+        i2c1 = I2C(0, scl=Pin(21), sda=Pin(22), freq=100000)
+    else:
+        i2c1 = I2C(0, scl=Pin(22), sda=Pin(21), freq=100000)
 
 # If use IPST-WIFI, uncomment the under this line and comment the above line
 # from machine import *
@@ -505,55 +522,82 @@ class iKB1z:
         """Move forward at spd (%). Optional duration in seconds."""
         self.Motor(FORWARD, spd)
         if t_sec > 0:
-            sleep(t_sec * 1000)
+            if isNRFCPU:
+                sleep(t_sec * 1000)
+            else:
+                sleep(t_sec)
 
     def fd2(self, spd1, spd2, t_sec=0):
         """Move forward with independent left/right speeds (%). Optional duration in seconds."""
         self.Motor2(FORWARD, spd1, spd2)
         if t_sec > 0:
-            sleep(t_sec * 1000)
+            if isNRFCPU:
+                sleep(t_sec * 1000)
+            else:
+                sleep(t_sec)
 
     def bk(self, spd, t_sec=0):
         """Move backward at spd (%). Optional duration in seconds."""
         self.Motor(BACKWARD, spd)
         if t_sec > 0:
-            sleep(t_sec * 1000)
+            if isNRFCPU:
+                sleep(t_sec * 1000)
+            else:
+                sleep(t_sec)
 
     def bk2(self, spd1, spd2, t_sec=0):
         """Move backward with independent left/right speeds (%). Optional duration in seconds."""
         self.Motor2(BACKWARD, spd1, spd2)
         if t_sec > 0:
-            sleep(t_sec * 1000)
+            if isNRFCPU:
+                sleep(t_sec * 1000)
+            else:
+                sleep(t_sec)
 
     def sl(self, spd, t_sec=0):
         """Spin left (in-place rotation) at spd (%). Optional duration in seconds."""
         self.Spin(SPIN_LEFT, spd)
         if t_sec > 0:
-            sleep(t_sec * 1000)
+            if isNRFCPU:
+                sleep(t_sec * 1000)
+            else:
+                sleep(t_sec)
 
     def sr(self, spd, t_sec=0):
         """Spin right (in-place rotation) at spd (%). Optional duration in seconds."""
         self.Spin(SPIN_RIGHT, spd)
         if t_sec > 0:
-            sleep(t_sec * 1000)
+            if isNRFCPU:
+                sleep(t_sec * 1000)
+            else:
+                sleep(t_sec)
 
     def tl(self, spd, t_sec=0):
         """Turn left (pivot turn) at spd (%). Optional duration in seconds."""
         self.Turn(TURN_LEFT, spd)
         if t_sec > 0:
-            sleep(t_sec * 1000)
+            if isNRFCPU:
+                sleep(t_sec * 1000)
+            else:
+                sleep(t_sec)
 
     def tr(self, spd, t_sec=0):
         """Turn right (pivot turn) at spd (%). Optional duration in seconds."""
         self.Turn(TURN_RIGHT, spd)
         if t_sec > 0:
-            sleep(t_sec * 1000)
+            if isNRFCPU:
+                sleep(t_sec * 1000)
+            else:
+                sleep(t_sec)
 
     def ao(self, t_sec=0):
         """All stop (stop all motors). Optional wait time in seconds."""
         self.MotorStop(M_ALL)
         if t_sec > 0:
-            sleep(t_sec * 1000)
+            if isNRFCPU:
+                sleep(t_sec * 1000)
+            else:
+                sleep(t_sec)
 
     # ---------------------------
     # Public API (serial bridge helpers)
