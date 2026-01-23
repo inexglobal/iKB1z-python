@@ -1,7 +1,8 @@
 # ===========================
 # File: main.py
 # ===========================
-# iKB1z QC / test script for micro:bit
+# Change main-ESP32.py to main.py first.
+# iKB1z QC / test script for ESP32
 # Focus: validate basic functions and periodically read ADC0..ADC7.
 #
 # What this test covers:
@@ -16,7 +17,8 @@
 # - If you see unexpected behavior, try running a minimal test first
 #   (e.g., only ADC or only motors) to isolate the subsystem.
 
-from microbit import *
+from machine import *
+import time
 from iKB1z import *
 
 # Create iKB1z object (default I2C address: 0x48)
@@ -39,34 +41,35 @@ kb.Servo(SV15, 165)
 # Motor / Spin quick test
 # ---------------------------
 # Run a short sequence to validate motor control commands.
-display.show(Image.SQUARE)
+display.text(str('Hello! IPST-WIFI'), 0, 0, 1)
+display.show()
+
 kb.Motor(FORWARD, 50)
-sleep(500)
+sleep(0.5)
 
-display.show(Image.NO)
 kb.Motor(BACKWARD, 50)
-sleep(500)
+sleep(0.5)
 
-display.show(Image.YES)
+
 kb.Spin(SPIN_LEFT, 50)
-sleep(500)
+sleep(0.5)
 
-display.show(Image.TRIANGLE)
+
 kb.Spin(SPIN_RIGHT, 50)
-sleep(500)
+sleep(0.5)
 
 kb.MotorStop(M_ALL)
-sleep(500)
+sleep(0.5)
 
 # ---------------------------
 # Periodic QC loop
 # ---------------------------
-t0 = running_time()  # time reference for 500ms tick
+t0 = time.ticks_ms()  # time reference for 500ms tick
 ft = 0               # frame / tick counter
 dir_motor = 0        # 0=FORWARD, 1=BACKWARD (matches iKB1z constants)
 
 while True:
-    t = running_time()
+    t = time.ticks_ms()
 
     # Run this block every 500ms
     if t - t0 >= 500:
@@ -83,8 +86,6 @@ while True:
         kb.SetMotor(M3, dir_motor, spd)
         kb.SetMotor(M4, dir_motor, spd)
 
-        # Visual marker: we are about to read ADC
-        display.show(Image.DIAMOND)
 
         # ---------------------------
         # ADC scan (ADC0..ADC7)
@@ -96,8 +97,6 @@ while True:
         # (Your iKB1z.ADC() also supports command-byte style ADC0..ADC7 if enabled)
         adc_values = [kb.ADC(ch) for ch in range(8)]
 
-        # Visual marker: ADC read completed
-        display.show(Image.YES)
 
         # Print results to the serial console
         print("ADC0-7 Read Test")
