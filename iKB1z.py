@@ -107,6 +107,7 @@ class iKB1z:
         self.ADDR = int(i2c_address)
         self.UART_BAUD_TYPE = 0
         self.SetUartBaud(uart_baud)
+        self.Reset()
 
         # Optional (disabled here):
         # Re-initialize the I2C frequency to improve compatibility on some boards.
