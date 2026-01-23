@@ -1,536 +1,537 @@
-# ===========================
-# File: iKB1z.py
-# ===========================
-# iKB1z MicroPython port (instance-based I2C address selection)
-# Public methods use PascalCase (leading capital).
-#
-# This module is a MicroPython translation of the MakeCode (PXT) extension for iKB1z.
-# It communicates with the iKB1z controller board over I2C and provides APIs for:
-# - Digital OUT/IN (with optional pull-up)
-# - Servo channel control (SV10..SV15)
-# - ADC reads (ADC0..ADC7) via I2C command bytes
-# - Motor control (group motor, per-channel motor, spin, turn, stop)
-# - Optional serial bridge helpers (SerialAvailable / SerialRead)
-#
-# Key stability notes (ADC-related):
-# - Some boards/firmwares may hang (block) on a 16-bit I2C read if the device does not
-#   respond as expected. For this reason:
-#   * We provide a presence check (__present) using i2c.scan()
-#   * ADC() supports a "settle_ms" delay between command write and read (default 0)
-#   * ADC() tries two command framings:
-#       A) write 1 byte command, then read 2 bytes
-#       B) write 2 bytes (cmd<<8), then read 2 bytes
-#
-# Notes:
-# - SerialAvailable() returns True/False
-# - SerialWrite() is currently commented out (disabled)
-
-from microbit import i2c, sleep
-
-# If use IPST-WIFI, uncomment the under this line and comment the above line
-# from machine import *
+from microbit import *
+try:
+    import utime as __utime
+except:
+    __utime = None
 
 # ---------------------------
-# Public constants (enums)
+# Public constants (enums) - OUTSIDE CLASS
 # ---------------------------
 
-# I2C address options (set by jumper on the iKB1z board)
-IKB1Z_0X48 = 0x48
-IKB1Z_0X49 = 0x49
+# Touch sensor connectors (active-low inputs on specific pins)
+TOUCH_A = 0
+TOUCH_B = 1
 
-# ADC command bytes (as defined in the original MakeCode enum)
-ADC0 = 0x80
-ADC1 = 0x90
-ADC2 = 0xA0
-ADC3 = 0xB0
-ADC4 = 0xC0
-ADC5 = 0xD0
-ADC6 = 0xE0
-ADC7 = 0xF0
+# Analog sensor connectors (P0/P1/P2 for analog read)
+AN_P0 = 0
+AN_P1 = 1
+AN_P2 = 2
 
-# Digital pin index mapping for the board I/O API (D0..D7)
-D0 = 0
-D1 = 1
-D2 = 2
-D3 = 3
-D4 = 4
-D5 = 5
-D6 = 6
-D7 = 7
+# Digital sensor connectors (P0/P1/P2 for digital read/write)
+D_P0 = 0
+D_P1 = 1
+D_P2 = 2
 
-# Digital output states
-OFF = 0
-ON = 1
+# Servo connectors (servo output pins)
+SV_P13 = 13
+SV_P14 = 14
+SV_P15 = 15
 
-# Servo channel command bytes (high byte values in the original protocol)
-SV10 = 0x41
-SV11 = 0x42
-SV12 = 0x44
-SV13 = 0x48
-SV14 = 0x50
-SV15 = 0x60
-SV_ALL = 0x7F
+# DC motor connectors (logical motor channels)
+M1 = 1
+M2 = 2
+M12 = 3
+M_ALL = 3
 
-# Motor channel command bytes (high byte values in the original protocol)
-M1 = 0x21
-M2 = 0x22
-M3 = 0x24
-M4 = 0x28
-M12 = 0x23
-M_ALL = 0x2F
-
-# Motor direction values
+# DC motions (motor direction / stop modes)
 FORWARD = 0
 BACKWARD = 1
+BRAKE = 2
+COAST = 3
 
-# Turn direction values
-TURN_LEFT = 0
-TURN_RIGHT = 1
-
-# Spin direction values
+# Spin / turn directions (for helper motions)
 SPIN_LEFT = 0
 SPIN_RIGHT = 1
 
+TURN_LEFT = 0
+TURN_RIGHT = 1
 
-class iKB1z:
-    def __init__(self, i2c_address=IKB1Z_0X48, uart_baud=9600):
-        """
-        Create an iKB1z object with a selectable I2C address.
 
-        i2c_address:
-          - 0x48 when the board jumper is CLOSED (default)
-          - 0x49 when the board jumper is OPEN
-
-        uart_baud:
-          - Used only for the (optional) serial bridge commands.
-        """
-        self.ADDR = int(i2c_address)
-        self.UART_BAUD_TYPE = 0
-        self.SetUartBaud(uart_baud)
-
-        # Optional (disabled here):
-        # Re-initialize the I2C frequency to improve compatibility on some boards.
-        # Lower frequencies can be more stable on long wires / noisy setups.
-        #
-        # Example:
-        #   i2c.init(freq=50000)   # 50 kHz (stable, slower)
-        #   i2c.init(freq=100000)  # 100 kHz (default-like)
-        #
-        # try:
-        #     i2c.init(freq=int(i2c_freq))
-        # except:
-        #     pass
+class ArtecRobo:
+    # ---------------------------
+    # Internal pin routing (maps connector ids to micro:bit pin objects)
+    # ---------------------------
+    __pin_analog = {0: pin0, 1: pin1, 2: pin2}          # AN_P0..AN_P2 -> pin0..pin2
+    __pin_digital = {0: pin0, 1: pin1, 2: pin2}         # D_P0..D_P2  -> pin0..pin2
+    __pin_servo = {13: pin13, 14: pin14, 15: pin15}     # SV_P13..SV_P15 -> pin13..pin15
 
     # ---------------------------
-    # Private helpers
+    # Minimal state (private) - keeps last-known output states
     # ---------------------------
-    def __clamp(self, x, lo, hi):
-        """Clamp integer x to the inclusive range [lo, hi]."""
+    __led_on = {D_P0: False, D_P1: False, D_P2: False}           # tracks LED on/off per connector
+    __buzzer_playing = {D_P0: False, D_P1: False, D_P2: False}   # tracks buzzer activity per connector
+
+    __servo_angle = {SV_P13: 90, SV_P14: 90, SV_P15: 90}         # remembers last servo angle per pin
+
+    __dc_speed = {M1: 1023, M2: 1023}                            # stores motor PWM value per motor
+    __dc_state = BRAKE                                           # stores last motor mode (FORWARD/BACKWARD/BRAKE/COAST)
+
+    # ---------------------------
+    # Private timing helpers (microsecond timing with utime if available)
+    # ---------------------------
+    @staticmethod
+    def __ticks_us():
+        """Return current time in microseconds (utime if present, else running_time*1000)."""
+        if __utime:
+            return __utime.ticks_us()
+        return running_time() * 1000
+
+    @staticmethod
+    def __ticks_diff(a, b):
+        """Return time difference a-b (utime ticks_diff if present, else plain subtraction)."""
+        if __utime:
+            return __utime.ticks_diff(a, b)
+        return a - b
+
+    @classmethod
+    def __pulse_in_us(cls, p, level, timeout_us=20000):
+        """
+        Measure pulse width in microseconds on pin p at logic level (0/1).
+        Returns:
+          - pulse width (us) on success
+          - -1 on timeout
+        """
+        level = 1 if level else 0
+        t0 = cls.__ticks_us()
+
+        # Wait while pin is already at level (ensure we catch a fresh pulse)
+        while p.read_digital() == level:
+            if cls.__ticks_diff(cls.__ticks_us(), t0) > timeout_us:
+                return -1
+
+        # Wait for pulse to start
+        while p.read_digital() != level:
+            if cls.__ticks_diff(cls.__ticks_us(), t0) > timeout_us:
+                return -1
+
+        t_start = cls.__ticks_us()
+
+        # Wait for pulse to end
+        while p.read_digital() == level:
+            if cls.__ticks_diff(cls.__ticks_us(), t0) > timeout_us:
+                return -1
+
+        t_end = cls.__ticks_us()
+        return cls.__ticks_diff(t_end, t_start)
+
+    # ---------------------------
+    # Small helpers (math / IO utilities)
+    # ---------------------------
+    @staticmethod
+    def __clamp(x, lo, hi):
+        """Clamp x into [lo, hi]."""
         if x < lo:
             return lo
         if x > hi:
             return hi
         return x
 
-    def __present(self):
-        """
-        Quick device presence check.
-        - Uses i2c.scan() to see if the current address ACKs.
-        - This adds overhead and may feel like a small delay.
-        """
-        try:
-            return self.ADDR in i2c.scan()
-        except:
-            # If scan is not available or fails, assume present to avoid blocking usage.
-            return True
+    @classmethod
+    def __map_0_100_to_0_1023(cls, speed_percent):
+        """Map speed 0..100 (%) to PWM duty 0..1023."""
+        s = cls.__clamp(int(speed_percent), 0, 100)
+        return (s * 1023) // 100
 
-    def __write_buf(self, b, repeat=False):
+    @classmethod
+    def __servo_write_deg(cls, p, deg, us_min=500, us_max=2500):
         """
-        Write a raw buffer to the device.
-        repeat=False means STOP condition after write.
-        Returns True on success, False on I2C error.
+        Write servo position in degrees on pin p using 50Hz PWM.
+        - period: 20ms (20000us)
+        - pulse: us_min..us_max mapped from 0..180 degrees
         """
-        try:
-            i2c.write(self.ADDR, b, repeat=bool(repeat))
-            return True
-        except OSError:
-            return False
+        deg = cls.__clamp(int(deg), 0, 180)
+        period_us = 20000
+        p.set_analog_period_microseconds(period_us)
 
-    def __write_u16be(self, value, repeat=False):
-        """
-        Write a 16-bit unsigned integer in BIG-ENDIAN order.
-        Returns True on success, False on I2C error.
-        """
-        v = int(value) & 0xFFFF
-        try:
-            i2c.write(
-                self.ADDR,
-                bytes([(v >> 8) & 0xFF, v & 0xFF]),
-                repeat=bool(repeat)
-            )
-            return True
-        except OSError:
-            return False
+        pulse_us = us_min + (us_max - us_min) * deg // 180
+        duty = pulse_us * 1023 // period_us
+        duty = cls.__clamp(duty, 0, 1023)
+        p.write_analog(duty)
 
-    def __write_u8(self, value, repeat=False):
-        """
-        Write a single byte (0..255).
-        Returns True on success, False on I2C error.
-        """
-        try:
-            i2c.write(self.ADDR, bytes([int(value) & 0xFF]), repeat=bool(repeat))
-            return True
-        except OSError:
-            return False
+    @classmethod
+    def __buzzer_on(cls, p, freq_hz):
+        """Enable tone output on pin p at freq_hz (best-effort PWM tone)."""
+        f = cls.__clamp(int(freq_hz), 1, 20000)
+        p.write_analog(512)  # 50% duty
+        p.set_analog_period_microseconds(int(1000000 // f))
 
-    def __read_u8(self, repeat=False):
-        """
-        Read 1 byte from the device.
-        Returns 0..255 on success, -1 on I2C error.
-        """
-        try:
-            return i2c.read(self.ADDR, 1, repeat=bool(repeat))[0]
-        except OSError:
-            return -1
-
-    def __read_u16be(self, repeat=False):
-        """
-        Read 2 bytes and return a 16-bit BIG-ENDIAN integer.
-        Returns 0..65535 on success, -1 on I2C error.
-        """
-        try:
-            data = i2c.read(self.ADDR, 2, repeat=bool(repeat))
-            return (data[0] << 8) | data[1]
-        except OSError:
-            return -1
-
-    def __to_bytes(self, buf):
-        """
-        Convert common input types to bytes:
-        - str -> UTF-8 bytes
-        - bytes/bytearray -> bytes
-        - list/iterable of ints -> bytes
-        """
-        if isinstance(buf, str):
-            return buf.encode("utf-8")
-        if isinstance(buf, (bytes, bytearray)):
-            return bytes(buf)
-        return bytes([int(x) & 0xFF for x in buf])
+    @staticmethod
+    def __buzzer_off(p):
+        """Stop tone output on pin p."""
+        p.write_analog(0)
+        p.write_digital(0)
 
     # ---------------------------
-    # Public API (PascalCase)
+    # Sensor APIs (public)
     # ---------------------------
-    def SetAddress(self, address):
-        """Change the I2C address used by this instance."""
-        self.ADDR = int(address)
+    @classmethod
+    def Light(cls, connector):
+        """Read light sensor (analog) from AN connector (P0/P1/P2)."""
+        return cls.__pin_analog[connector].read_analog()
 
-    def Out(self, p, st):
+    @classmethod
+    def SoundLevel(cls, connector):
+        """Read sound level (analog) from AN connector (P0/P1/P2)."""
+        return cls.__pin_analog[connector].read_analog()
+
+    @classmethod
+    def IR(cls, connector):
+        """Read IR sensor (analog) from AN connector (P0/P1/P2)."""
+        return cls.__pin_analog[connector].read_analog()
+
+    @classmethod
+    def WaterLevel(cls, connector):
+        """Read water level sensor (analog) from AN connector (P0/P1/P2)."""
+        return cls.__pin_analog[connector].read_analog()
+
+    @classmethod
+    def TempC(cls, connector):
         """
-        Digital output control.
-
-        p: digital pin index (0..7)
-        st: output state (OFF=0, ON=1)
-
-        Protocol:
-          write UInt16BE value = ((8 + p) << 8) | st
+        Read temperature sensor (analog) and convert to Celsius.
+        Assumes LM35-like scaling: (mV - 500) / 10.
         """
-        p = self.__clamp(int(p), 0, 7)
-        st = 1 if int(st) else 0
-        self.__write_u16be(((8 + p) << 8) | st)
+        v = cls.__pin_analog[connector].read_analog()
+        mv = v * 3300 // 1023
+        return (mv - 500) / 10.0
 
-    def In(self, p):
+    @classmethod
+    def SonarTrigEcho(cls, connector):
         """
-        Digital input read (no pull-up).
-
-        p: digital pin index (0..7)
-
-        Protocol:
-          write UInt16BE value = ((8 + p) << 8) | 2
-          read  UInt8 value
+        Ultrasonic distance measurement on one pin (trigger+echo combined).
+        Returns:
+          - distance in cm (float)
+          - -1 on timeout / invalid pulse
         """
-        p = self.__clamp(int(p), 0, 7)
-        if not self.__write_u16be(((8 + p) << 8) | 2):
-            return -1
-        return self.__read_u8()
+        p = cls.__pin_digital[connector]
 
-    def InPullUp(self, p):
-        """
-        Digital input read with pull-up enabled.
+        # Trigger pulse (10us high)
+        p.write_digital(0)
+        sleep(2)
+        p.write_digital(1)
 
-        p: digital pin index (0..7)
+        t = cls.__ticks_us()
+        while cls.__ticks_diff(cls.__ticks_us(), t) < 10:
+            pass
 
-        Protocol:
-          write UInt16BE value = ((8 + p) << 8) | 3
-          read  UInt8 value
-        """
-        p = self.__clamp(int(p), 0, 7)
-        if not self.__write_u16be(((8 + p) << 8) | 3):
-            return -1
-        return self.__read_u8()
+        p.write_digital(0)
 
-    def Servo(self, ch, angle):
-        """
-        Servo channel control.
-
-        Supported channel styles:
-          1) Numeric channel: 10..15 (mapped to SV10..SV15)
-          2) Command byte: SV10..SV15, SV_ALL
-
-        angle:
-          MakeCode supports -1..200:
-            -1 commonly means "free / detach"
-          We clamp to [-1..200] and send as 8-bit (two's complement for -1 -> 255)
-
-        Protocol:
-          write UInt16BE value = (servo_cmd << 8) | angle_byte
-        """
-        cmd_table = {10: SV10, 11: SV11, 12: SV12, 13: SV13, 14: SV14, 15: SV15}
-        ch_i = int(ch)
-
-        # Accept both numeric channel (10..15) and command bytes (SV10..SV15/SV_ALL)
-        if ch_i in cmd_table:
-            cmd = cmd_table[ch_i]
-        elif ch_i in (SV10, SV11, SV12, SV13, SV14, SV15, SV_ALL):
-            cmd = ch_i
-        else:
-            return  # invalid channel -> do nothing
-
-        a = self.__clamp(int(angle), -1, 200) & 0xFF
-        self.__write_u16be(((int(cmd) & 0xFF) << 8) | a)
-
-    def ADC(self, adc_ch, settle_ms=0):
-        """
-        ADC read.
-
-        Supported input styles:
-          1) ADC(0..7)            : channel index style
-          2) ADC(ADC0..ADC7)      : command byte style
-          else -> return -1
-
-        settle_ms:
-          Optional delay between command write and 16-bit read.
-          Some devices need a short conversion time before data is ready.
-
-        Protocol (MakeCode):
-          write ADC_CH (UInt8)
-          read  UInt16BE
-
-        Implementation detail:
-          Some firmwares may accept alternative framing, so we try:
-            A) write 1 byte cmd, then read 2 bytes
-            B) write 2 bytes (cmd<<8), then read 2 bytes
-        """
-        if not self.__present():
+        pulse = cls.__pulse_in_us(p, 1, timeout_us=20000)
+        if pulse <= 0:
             return -1
 
-        cmd_table = [ADC0, ADC1, ADC2, ADC3, ADC4, ADC5, ADC6, ADC7]
-        x = int(adc_ch)
+        # distance(cm) = (pulse_us * speed_of_sound_cm_per_us) / 2
+        # speed of sound ~343 m/s => 0.0343 cm/us => /2 => 0.01715 cm/us
+        return (pulse * 343) / 20000.0
 
-        # 1) Channel index style
-        if 0 <= x <= 7:
-            cmd = cmd_table[x]
-        # 2) Command byte style
-        elif x in cmd_table:
-            cmd = x
-        # 3) Invalid
-        else:
-            return -1
-
-        # Method A: write cmd as 1 byte, then read 2 bytes
-        if self.__write_u8(cmd, repeat=False):
-            if settle_ms > 0:
-                sleep(int(settle_ms))
-            v = self.__read_u16be(repeat=False)
-            if v != -1:
-                return v
-
-        # Method B: write cmd in high byte (2 bytes), then read 2 bytes
-        if self.__write_u16be((int(cmd) << 8) | 0x00, repeat=False):
-            if settle_ms > 0:
-                sleep(int(settle_ms))
-            return self.__read_u16be(repeat=False)
-
-        return -1
-
-    def Motor(self, direction, speed):
+    @classmethod
+    def IsTouchSensorPressed(cls, connector):
         """
-        Motor group control (both motors at the same speed).
-
-        direction:
-          FORWARD (0) or BACKWARD (1)
-        speed:
-          0..100
-
-        Protocol:
-          Forward : write (0x23<<8) | speed
-          Backward: write (0x23<<8) | (256 - speed)
+        Read touch sensor state.
+        - TOUCH_A -> pin5 (active low)
+        - TOUCH_B -> pin11 (active low)
         """
-        spd = self.__clamp(int(speed), 0, 100)
-        if int(direction) == FORWARD:
-            self.__write_u16be((0x23 << 8) | (spd & 0xFF))
-        else:
-            self.__write_u16be((0x23 << 8) | ((256 - spd) & 0xFF))
+        if connector == TOUCH_A:
+            return pin5.read_digital() == 0
+        if connector == TOUCH_B:
+            return pin11.read_digital() == 0
+        return False
 
-    def Reset(self):
+    # ---------------------------
+    # LED APIs
+    # ---------------------------
+    @classmethod
+    def LED(cls, connector, val):
+        """Set digital output (LED on/off) on D connector (P0/P1/P2)."""
+        p = cls.__pin_digital[connector]
+        p.write_digital(val)
+        cls.__led_on[connector] = bool(val & 0x1)
+
+    @classmethod
+    def IsLEDOn(cls, connector):
+        """Return cached LED state for the given connector."""
+        return bool(cls.__led_on.get(connector, False))
+
+    # ---------------------------
+    # Buzzer APIs
+    # ---------------------------
+    @classmethod
+    def Buzzer(cls, connector, freq_hz):
+        """Start buzzer/tone on D connector at freq_hz."""
+        p = cls.__pin_digital[connector]
+        cls.__buzzer_on(p, freq_hz)
+        cls.__buzzer_playing[connector] = True
+
+    @classmethod
+    def NoBuzzer(cls, connector):
+        """Stop buzzer/tone on D connector."""
+        p = cls.__pin_digital[connector]
+        cls.__buzzer_off(p)
+        cls.__buzzer_playing[connector] = False
+
+    @classmethod
+    def IsBuzzerPlaying(cls, connector):
+        """Return cached buzzer playing state for the given connector."""
+        return bool(cls.__buzzer_playing.get(connector, False))
+
+    # ---------------------------
+    # Servo APIs
+    # ---------------------------
+    @classmethod
+    def Servo(cls, connector, angle):
+        """Set servo angle (0..180) on SV connector pin (P13/P14/P15)."""
+        a = cls.__clamp(int(angle), 0, 180)
+        p = cls.__pin_servo[connector]
+        cls.__servo_write_deg(p, a)
+        cls.__servo_angle[connector] = a
+
+    @classmethod
+    def ServoSpeed(cls, connector, angle, speed):
         """
-        Reset command (protocol-defined).
-        MakeCode writes 0 as a single byte.
+        Move a servo gradually to target angle with a simple speed parameter.
+        - speed: 1..20 (higher = faster)
         """
-        self.__write_u8(0)
+        spd = cls.__clamp(int(speed), 1, 20)
+        a_to = cls.__clamp(int(angle), 0, 180)
 
-    def SetMotor(self, channel, direction, speed):
+        a_from = int(cls.__servo_angle.get(connector, 90))
+        diff = abs(a_to - a_from)
+        if diff == 0:
+            return
+
+        interval = abs(spd - 20) + 3  # ms delay per degree step
+        step = 1 if (a_to - a_from) > 0 else -1
+
+        p = cls.__pin_servo[connector]
+        a = a_from
+        for _ in range(diff):
+            a += step
+            cls.__servo_write_deg(p, a)
+            sleep(interval)
+
+        cls.__servo_angle[connector] = a_to
+
+    @classmethod
+    def AsyncMoveServoMotor(cls, speed, angle13, angle14, angle15):
         """
-        Per-channel motor control.
-
-        channel:
-          M1, M2, M3, M4, M12, M_ALL (command byte for high byte)
-        direction:
-          FORWARD or BACKWARD
-        speed:
-          0..100
-
-        Protocol:
-          Forward : write (channel<<8) | speed
-          Backward: write (channel<<8) | (256 - speed)
+        Move 3 servos together "asynchronously" so they finish at the same time.
+        Uses a simple error-accumulation approach (like Bresenham).
         """
-        ch = int(channel) & 0xFF
-        spd = self.__clamp(int(speed), 0, 100)
-        val = spd if int(direction) == FORWARD else ((256 - spd) & 0xFF)
-        self.__write_u16be((ch << 8) | val)
+        spd = cls.__clamp(int(speed), 1, 20)
+        a13 = cls.__clamp(int(angle13), 0, 180)
+        a14 = cls.__clamp(int(angle14), 0, 180)
+        a15 = cls.__clamp(int(angle15), 0, 180)
 
-    def Spin(self, spin_dir, speed):
+        interval = abs(spd - 20) + 3
+
+        cur13 = int(cls.__servo_angle.get(SV_P13, 90))
+        cur14 = int(cls.__servo_angle.get(SV_P14, 90))
+        cur15 = int(cls.__servo_angle.get(SV_P15, 90))
+
+        d13 = abs(a13 - cur13)
+        d14 = abs(a14 - cur14)
+        d15 = abs(a15 - cur15)
+        maxd = max(d13, d14, d15)
+        if maxd == 0:
+            return
+
+        dir13 = 1 if a13 >= cur13 else -1
+        dir14 = 1 if a14 >= cur14 else -1
+        dir15 = 1 if a15 >= cur15 else -1
+
+        p13 = cls.__pin_servo[SV_P13]
+        p14 = cls.__pin_servo[SV_P14]
+        p15 = cls.__pin_servo[SV_P15]
+
+        e13 = 0
+        e14 = 0
+        e15 = 0
+
+        for _ in range(maxd):
+            if d13:
+                e13 += d13
+                if e13 >= maxd:
+                    e13 -= maxd
+                    cur13 += dir13
+                    cls.__servo_write_deg(p13, cur13)
+
+            if d14:
+                e14 += d14
+                if e14 >= maxd:
+                    e14 -= maxd
+                    cur14 += dir14
+                    cls.__servo_write_deg(p14, cur14)
+
+            if d15:
+                e15 += d15
+                if e15 >= maxd:
+                    e15 -= maxd
+                    cur15 += dir15
+                    cls.__servo_write_deg(p15, cur15)
+
+            sleep(interval)
+
+        cls.__servo_angle[SV_P13] = a13
+        cls.__servo_angle[SV_P14] = a14
+        cls.__servo_angle[SV_P15] = a15
+
+    # ---------------------------
+    # DC Motor APIs
+    # ---------------------------
+    @classmethod
+    def SetMotor(cls, connector, motion=COAST, speed=0):
         """
-        Spin in place (motors in opposite directions).
-
-        spin_dir:
-          SPIN_LEFT or SPIN_RIGHT
-        speed:
-          0..100
-
-        Protocol:
-          Left:
-            M1 = speed, M2 = 256 - speed
-          Right:
-            M2 = speed, M1 = 256 - speed
+        Drive a DC motor channel with a motion mode and speed.
+        - connector: M1 or M2
+        - motion: FORWARD / BACKWARD / BRAKE / COAST
+        - speed: 0..100 (%)
+        Note: PWM is inverted here (pwm = 1023 - mapped_speed) based on driver wiring.
         """
-        spd = self.__clamp(int(speed), 0, 100) & 0xFF
-        rev = (256 - spd) & 0xFF
-        if int(spin_dir) == SPIN_LEFT:
-            self.__write_u16be((0x21 << 8) | spd)
-            self.__write_u16be((0x22 << 8) | rev)
-        else:
-            self.__write_u16be((0x22 << 8) | spd)
-            self.__write_u16be((0x21 << 8) | rev)
+        speed = cls.__map_0_100_to_0_1023(int(speed))
+        s = cls.__clamp(int(speed), 0, 1023)
+        pwm = 1023 - s  # inverted PWM (driver-dependent)
 
-    def Turn(self, turn_dir, speed):
-        """
-        Turn (pivot) by stopping one motor and driving the other.
+        # Cache PWM per motor (used when calling with different motion values)
+        if connector == M1:
+            cls.__dc_speed[M1] = pwm
+        if connector == M2:
+            cls.__dc_speed[M2] = pwm
 
-        turn_dir:
-          TURN_LEFT or TURN_RIGHT
-        speed:
-          0..100
+        m = int(motion)
 
-        Protocol:
-          Left : M2 = speed, M1 = 0
-          Right: M1 = speed, M2 = 0
-        """
-        spd = self.__clamp(int(speed), 0, 100) & 0xFF
-        if int(turn_dir) == TURN_LEFT:
-            self.__write_u16be((0x22 << 8) | spd)
-            self.__write_u16be((0x21 << 8) | 0)
-        else:
-            self.__write_u16be((0x21 << 8) | spd)
-            self.__write_u16be((0x22 << 8) | 0)
+        # Motor 1 wiring: DIR/PWM on pin8 and pin12 (per your mapping)
+        if connector == M1:
+            sp = int(cls.__dc_speed[M1])
+            if m == FORWARD:
+                pin8.write_digital(1)
+                pin12.write_analog(sp)
+            elif m == BACKWARD:
+                pin8.write_analog(sp)
+                pin12.write_digital(1)
+            elif m == BRAKE:
+                pin8.write_digital(1)
+                pin12.write_digital(1)
+            else:  # COAST
+                pin8.write_digital(0)
+                pin12.write_digital(0)
 
-    def MotorStop(self, ch):
-        """
-        Stop both motors (AO block in MakeCode).
-        Protocol: write (0x23<<8) | 0
-        """
-        if ch == M1 or ch == 1:
-            self.__write_u16be((M1 << 8) | 0)
-        if ch == M2 or ch == 2:
-            self.__write_u16be((M2 << 8) | 0)
-        if ch == M3 or ch == 3:
-            self.__write_u16be((M3 << 8) | 0)
-        if ch == M4 or ch == 4:
-            self.__write_u16be((M4 << 8) | 0)
-        if ch == M12 or ch == 12:
-            self.__write_u16be((M12 << 8) | 0)
+        # Motor 2 wiring: DIR/PWM on pin0 and pin16 (per your mapping)
+        if connector == M2:
+            sp = int(cls.__dc_speed[M2])
+            if m == FORWARD:
+                pin0.write_digital(1)
+                pin16.write_analog(sp)
+            elif m == BACKWARD:
+                pin0.write_analog(sp)
+                pin16.write_digital(1)
+            elif m == BRAKE:
+                pin0.write_digital(1)
+                pin16.write_digital(1)
+            else:  # COAST
+                pin0.write_digital(0)
+                pin16.write_digital(0)
+
+        cls.__dc_state = m
+
+    @classmethod
+    def Move(cls, direction, speed):
+        """Drive both motors in the same direction at the same speed (%)."""
+        cls.SetMotor(M1, direction, speed)
+        cls.SetMotor(M2, direction, speed)
+
+    @classmethod
+    def Move2(cls, direction, speed1, speed2):
+        """Drive both motors in the same direction with independent speeds (%)."""
+        cls.SetMotor(M1, direction, speed1)
+        cls.SetMotor(M2, direction, speed2)
+
+    @classmethod
+    def Spin(cls, direction, speed):
+        """Spin in place by driving motors in opposite directions."""
+        if direction == SPIN_LEFT:
+            cls.SetMotor(M1, BACKWARD, speed)
+            cls.SetMotor(M2, FORWARD, speed)
+        if direction == SPIN_RIGHT:
+            cls.SetMotor(M1, FORWARD, speed)
+            cls.SetMotor(M2, BACKWARD, speed)
+
+    @classmethod
+    def Turn(cls, direction, speed):
+        """Arc turn by coasting one motor and driving the other forward."""
+        if direction == TURN_LEFT:
+            cls.SetMotor(M1, COAST)
+            cls.SetMotor(M2, FORWARD, speed)
+        if direction == TURN_RIGHT:
+            cls.SetMotor(M1, FORWARD, speed)
+            cls.SetMotor(M2, COAST)
+
+    @classmethod
+    def MotorStop(cls, ch):
+        """Stop motor(s) by setting COAST."""
+        if ch == M1:
+            cls.SetMotor(M1, COAST)
+        if ch == M2:
+            cls.SetMotor(M2, COAST)
         if ch == M_ALL:
-            self.__write_u16be((M_ALL << 8) | 0)
-        
+            cls.SetMotor(M1, COAST)
+            cls.SetMotor(M2, COAST)
 
-    def SerialAvailable(self):
-        """
-        Query serial RX buffer availability via the board's serial bridge.
+    # ---------------------------
+    # Public API (short movement helpers)
+    # ---------------------------
+    # These are convenience wrappers around Move/Move2/Turn/Spin.
+    # If t_sec > 0, the robot runs for that duration (seconds).
+    # Note: these functions do not auto-stop at the end; call ao() if needed.
 
-        Protocol:
-          write 0x0001 (UInt16BE)
-          read  UInt8
-          return True if > 0
-        """
-        if not self.__write_u16be(0x0001):
-            return False
-        r = self.__read_u8()
-        return (r > 0)
+    def fd(self, spd, t_sec=0):
+        """Move forward at spd (%). Optional duration in seconds."""
+        self.Move(FORWARD, spd)
+        if t_sec > 0:
+            sleep(t_sec * 1000)
 
-    def SerialRead(self):
-        """
-        Read one byte from the board's serial bridge RX buffer.
+    def fd2(self, spd1, spd2, t_sec=0):
+        """Move forward with independent left/right speeds (%). Optional duration in seconds."""
+        self.Move2(FORWARD, spd1, spd2)
+        if t_sec > 0:
+            sleep(t_sec * 1000)
 
-        Protocol:
-          write 0x0002 (UInt16BE)
-          read  UInt8
-        """
-        if not self.__write_u16be(0x0002):
-            return -1
-        return self.__read_u8()
+    def bk(self, spd, t_sec=0):
+        """Move backward at spd (%). Optional duration in seconds."""
+        self.Move(BACKWARD, spd)
+        if t_sec > 0:
+            sleep(t_sec * 1000)
 
-    def SetUartBaud(self, baudrate):
-        """
-        Map baud rate to a small type code used by the serial bridge header (0x04 | type).
-        """
-        self.UART_BAUD_TYPE = 0
-        if baudrate == 2400:
-            self.UART_BAUD_TYPE = 0
-        elif baudrate == 9600:
-            self.UART_BAUD_TYPE = 1
-        elif baudrate == 57600:
-            self.UART_BAUD_TYPE = 2
-        elif baudrate == 115200:
-            self.UART_BAUD_TYPE = 3
+    def bk2(self, spd1, spd2, t_sec=0):
+        """Move backward with independent left/right speeds (%). Optional duration in seconds."""
+        self.Move2(BACKWARD, spd1, spd2)
+        if t_sec > 0:
+            sleep(t_sec * 1000)
 
-    # SerialWrite() is currently disabled (commented out).
-    # Keep this section as reference if you re-enable it later.
-    #
-    # def SerialWrite(self, buf, chunk_size=16):
-    #     """
-    #     Write data to the board's serial bridge via I2C.
-    #     buf can be str/bytes/bytearray/list-of-int.
-    #
-    #     To improve reliability, payload is sent in chunks to avoid I2C buffer issues.
-    #     """
-    #     payload = self.__to_bytes(buf)
-    #     baud = int(self.UART_BAUD_TYPE) & 0xFF
-    #     header = bytes([(0x04 | baud) & 0xFF])
-    #
-    #     # Send header
-    #     if not self.__write_buf(header, repeat=False):
-    #         return False
-    #
-    #     # Send payload in chunks
-    #     cs = int(chunk_size)
-    #     if cs <= 0:
-    #         cs = 16
-    #
-    #     n = len(payload)
-    #     i0 = 0
-    #     while i0 < n:
-    #         part = payload[i0:i0 + cs]
-    #         if not self.__write_buf(part, repeat=False):
-    #             return False
-    #         i0 += cs
-    #
-    #     return True
+    def sl(self, spd, t_sec=0):
+        """Spin left (in-place rotation) at spd (%). Optional duration in seconds."""
+        self.Spin(SPIN_LEFT, spd)
+        if t_sec > 0:
+            sleep(t_sec * 1000)
+
+    def sr(self, spd, t_sec=0):
+        """Spin right (in-place rotation) at spd (%). Optional duration in seconds."""
+        self.Spin(SPIN_RIGHT, spd)
+        if t_sec > 0:
+            sleep(t_sec * 1000)
+
+    def tl(self, spd, t_sec=0):
+        """Turn left (arc turn) at spd (%). Optional duration in seconds."""
+        self.Turn(TURN_LEFT, spd)
+        if t_sec > 0:
+            sleep(t_sec * 1000)
+
+    def tr(self, spd, t_sec=0):
+        """Turn right (arc turn) at spd (%). Optional duration in seconds."""
+        self.Turn(TURN_RIGHT, spd)
+        if t_sec > 0:
+            sleep(t_sec * 1000)
+
+    def ao(self, t_sec=0):
+        """All stop (stop both motors). Optional wait time in seconds."""
+        self.MotorStop(M_ALL)
+        if t_sec > 0:
+            sleep(t_sec * 1000)
