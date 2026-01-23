@@ -21,29 +21,93 @@
 #       A) write 1 byte command, then read 2 bytes
 #       B) write 2 bytes (cmd<<8), then read 2 bytes
 #
-# Notes:
-# - SerialAvailable() returns True/False
-# - SerialWrite() is currently commented out (disabled)
+# Sleep behavior requirement (as requested):
+# - micro:bit uses sleep(ms)
+# - other boards use sleep(seconds)
+# - movement helpers keep the original if self.IsMicroBit: sleep(t_sec*1000) else sleep(t_sec)
+# - ADC(settle_ms) keeps ms input; non-micro:bit converts to seconds
+
 import os
 
-__board_name = os.uname().machine
+# ---------------------------
+# Board detect / imports
+# ---------------------------
+__board_name = ""
+try:
+    __board_name = os.uname().machine
+except:
+    __board_name = ""
 
 if "micro:bit" in __board_name:
-    from microbit import i2c, sleep
+    from microbit import i2c as _raw_i2c, sleep  # sleep(ms)
 else:
-    from machine import I2C
-    from time import sleep
+    try:
+        from time import sleep  # sleep(seconds)
+    except:
+        import utime
+        sleep = utime.sleep
+
+    from machine import I2C, Pin
+
+    # Default I2C selection by board string (edit as needed)
     if "KidBright32" in __board_name:
-        i2c1 = I2C(1, scl=Pin(5), sda=Pin(4), freq=100000)
+        _raw_i2c = I2C(1, scl=Pin(5), sda=Pin(4), freq=100000)
     elif "KidMotor V4" in __board_name:
-        i2c1 = I2C(0, scl=Pin(5), sda=Pin(4), freq=100000)
+        _raw_i2c = I2C(0, scl=Pin(5), sda=Pin(4), freq=100000)
     elif "Mbits" in __board_name:
-        i2c1 = I2C(0, scl=Pin(21), sda=Pin(22), freq=100000)
+        _raw_i2c = I2C(0, scl=Pin(21), sda=Pin(22), freq=100000)
     else:
-        i2c1 = I2C(0, scl=Pin(22), sda=Pin(21), freq=100000)
+        # Common ESP32 default: SCL=22, SDA=21
+        _raw_i2c = I2C(0, scl=Pin(22), sda=Pin(21), freq=100000)
 
 # If use IPST-WIFI, uncomment the under this line and comment the above line
 # from machine import *
+
+# ---------------------------
+# I2C adapter (unify API)
+# ---------------------------
+class _I2CBusAdapter:
+    """
+    Unify I2C calls into:
+      - scan()
+      - write(addr, buf, repeat=False)
+      - read(addr, n, repeat=False)
+
+    micro:bit:
+      i2c.write(addr, buf, repeat=bool)
+      i2c.read(addr, n, repeat=bool)
+
+    machine.I2C:
+      i2c.writeto(addr, buf, stop=True/False)
+      i2c.readfrom(addr, n, stop=True/False)
+    """
+    def __init__(self, raw_i2c, is_microbit=False):
+        self._i2c = raw_i2c
+        self._is_microbit = bool(is_microbit)
+
+    def scan(self):
+        return self._i2c.scan()
+
+    def write(self, addr, buf, repeat=False):
+        if self._is_microbit:
+            self._i2c.write(int(addr), bytes(buf), repeat=bool(repeat))
+        else:
+            # repeat=True => no STOP => stop=False
+            try:
+                self._i2c.writeto(int(addr), bytes(buf), stop=(not bool(repeat)))
+            except TypeError:
+                # Some ports ignore 'stop'
+                self._i2c.writeto(int(addr), bytes(buf))
+
+    def read(self, addr, n, repeat=False):
+        if self._is_microbit:
+            return self._i2c.read(int(addr), int(n), repeat=bool(repeat))
+        else:
+            try:
+                return self._i2c.readfrom(int(addr), int(n), stop=(not bool(repeat)))
+            except TypeError:
+                return self._i2c.readfrom(int(addr), int(n))
+
 
 # ---------------------------
 # Public constants (enums)
@@ -108,7 +172,7 @@ SPIN_RIGHT = 1
 
 
 class iKB1z:
-    def __init__(self, i2c_address=IKB1Z_0X48, uart_baud=9600):
+    def __init__(self, i2c_address=IKB1Z_0X48, uart_baud=9600, i2c_bus=None):
         """
         Create an iKB1z object with a selectable I2C address.
 
@@ -116,33 +180,28 @@ class iKB1z:
           - 0x48 when the board jumper is CLOSED (default)
           - 0x49 when the board jumper is OPEN
 
-        uart_baud:
-          - Used only for the (optional) serial bridge commands.
+        i2c_bus:
+          - Optional. Pass a ready I2C object for your board.
+            * micro:bit -> microbit.i2c
+            * other boards -> machine.I2C(...)
+          - If not provided, uses the default created at import time.
         """
         if "micro:bit" in __board_name:
             self.IsMicroBit = True
         else:
             self.IsMicroBit = False
+
         self.ADDR = int(i2c_address)
         self.UART_BAUD_TYPE = 0
+
+        raw = i2c_bus if (i2c_bus is not None) else _raw_i2c
+        self._bus = _I2CBusAdapter(raw, is_microbit=self.IsMicroBit)
+
         self.SetUartBaud(uart_baud)
         self.Reset()
 
-        # Optional (disabled here):
-        # Re-initialize the I2C frequency to improve compatibility on some boards.
-        # Lower frequencies can be more stable on long wires / noisy setups.
-        #
-        # Example:
-        #   i2c.init(freq=50000)   # 50 kHz (stable, slower)
-        #   i2c.init(freq=100000)  # 100 kHz (default-like)
-        #
-        # try:
-        #     i2c.init(freq=int(i2c_freq))
-        # except:
-        #     pass
-
     # ---------------------------
-    # Private helpers (internal utilities; not part of the public API)
+    # Private helpers (internal utilities)
     # ---------------------------
     def __clamp(self, x, lo, hi):
         """Clamp integer x to the inclusive range [lo, hi]."""
@@ -154,83 +213,55 @@ class iKB1z:
 
     def __present(self):
         """
-        Quick device presence check.
-        - Uses i2c.scan() to see if the current address ACKs.
-        - This adds overhead and may feel like a small delay.
+        Quick device presence check using scan().
         """
         try:
-            return self.ADDR in i2c.scan()
+            return self.ADDR in self._bus.scan()
         except:
-            # If scan is not available or fails, assume present to avoid blocking usage.
             return True
 
     def __write_buf(self, b, repeat=False):
-        """
-        Write a raw buffer to the device.
-        repeat=False means STOP condition after write.
-        Returns True on success, False on I2C error.
-        """
+        """Write a raw buffer. Returns True on success, False on I2C error."""
         try:
-            i2c.write(self.ADDR, b, repeat=bool(repeat))
+            self._bus.write(self.ADDR, b, repeat=bool(repeat))
             return True
         except OSError:
             return False
 
     def __write_u16be(self, value, repeat=False):
-        """
-        Write a 16-bit unsigned integer in BIG-ENDIAN order.
-        Returns True on success, False on I2C error.
-        """
+        """Write 16-bit unsigned int, big-endian. Returns True/False."""
         v = int(value) & 0xFFFF
         try:
-            i2c.write(
-                self.ADDR,
-                bytes([(v >> 8) & 0xFF, v & 0xFF]),
-                repeat=bool(repeat)
-            )
+            self._bus.write(self.ADDR, bytes([(v >> 8) & 0xFF, v & 0xFF]), repeat=bool(repeat))
             return True
         except OSError:
             return False
 
     def __write_u8(self, value, repeat=False):
-        """
-        Write a single byte (0..255).
-        Returns True on success, False on I2C error.
-        """
+        """Write 1 byte. Returns True/False."""
         try:
-            i2c.write(self.ADDR, bytes([int(value) & 0xFF]), repeat=bool(repeat))
+            self._bus.write(self.ADDR, bytes([int(value) & 0xFF]), repeat=bool(repeat))
             return True
         except OSError:
             return False
 
     def __read_u8(self, repeat=False):
-        """
-        Read 1 byte from the device.
-        Returns 0..255 on success, -1 on I2C error.
-        """
+        """Read 1 byte. Returns 0..255, or -1 on I2C error."""
         try:
-            return i2c.read(self.ADDR, 1, repeat=bool(repeat))[0]
+            return self._bus.read(self.ADDR, 1, repeat=bool(repeat))[0]
         except OSError:
             return -1
 
     def __read_u16be(self, repeat=False):
-        """
-        Read 2 bytes and return a 16-bit BIG-ENDIAN integer.
-        Returns 0..65535 on success, -1 on I2C error.
-        """
+        """Read 2 bytes, big-endian. Returns 0..65535, or -1 on I2C error."""
         try:
-            data = i2c.read(self.ADDR, 2, repeat=bool(repeat))
+            data = self._bus.read(self.ADDR, 2, repeat=bool(repeat))
             return (data[0] << 8) | data[1]
         except OSError:
             return -1
 
     def __to_bytes(self, buf):
-        """
-        Convert common input types to bytes:
-        - str -> UTF-8 bytes
-        - bytes/bytearray -> bytes
-        - list/iterable of ints -> bytes
-        """
+        """Convert str/bytes/bytearray/list-of-int to bytes."""
         if isinstance(buf, str):
             return buf.encode("utf-8")
         if isinstance(buf, (bytes, bytearray)):
@@ -247,12 +278,7 @@ class iKB1z:
     def Out(self, p, st):
         """
         Digital output control.
-
-        p: digital pin index (0..7)
-        st: output state (OFF=0, ON=1)
-
-        Protocol:
-          write UInt16BE value = ((8 + p) << 8) | st
+        Protocol: write UInt16BE = ((8 + p) << 8) | st
         """
         p = self.__clamp(int(p), 0, 7)
         st = 1 if int(st) else 0
@@ -261,12 +287,7 @@ class iKB1z:
     def In(self, p):
         """
         Digital input read (no pull-up).
-
-        p: digital pin index (0..7)
-
-        Protocol:
-          write UInt16BE value = ((8 + p) << 8) | 2
-          read  UInt8 value
+        Protocol: write UInt16BE = ((8 + p) << 8) | 2, then read UInt8
         """
         p = self.__clamp(int(p), 0, 7)
         if not self.__write_u16be(((8 + p) << 8) | 2):
@@ -275,13 +296,8 @@ class iKB1z:
 
     def InPullUp(self, p):
         """
-        Digital input read with pull-up enabled.
-
-        p: digital pin index (0..7)
-
-        Protocol:
-          write UInt16BE value = ((8 + p) << 8) | 3
-          read  UInt8 value
+        Digital input read (pull-up).
+        Protocol: write UInt16BE = ((8 + p) << 8) | 3, then read UInt8
         """
         p = self.__clamp(int(p), 0, 7)
         if not self.__write_u16be(((8 + p) << 8) | 3):
@@ -291,29 +307,19 @@ class iKB1z:
     def Servo(self, ch, angle):
         """
         Servo channel control.
-
-        Supported channel styles:
-          1) Numeric channel: 10..15 (mapped to SV10..SV15)
-          2) Command byte: SV10..SV15, SV_ALL
-
-        angle:
-          MakeCode supports -1..200:
-            -1 commonly means "free / detach"
-          We clamp to [-1..200] and send as 8-bit (two's complement for -1 -> 255)
-
-        Protocol:
-          write UInt16BE value = (servo_cmd << 8) | angle_byte
+        ch: 10..15 or SV10..SV15/SV_ALL
+        angle: -1..200 (sent as 8-bit; -1 => 255)
+        Protocol: write UInt16BE = (servo_cmd << 8) | angle_byte
         """
         cmd_table = {10: SV10, 11: SV11, 12: SV12, 13: SV13, 14: SV14, 15: SV15}
         ch_i = int(ch)
 
-        # Accept both numeric channel (10..15) and command bytes (SV10..SV15/SV_ALL)
         if ch_i in cmd_table:
             cmd = cmd_table[ch_i]
         elif ch_i in (SV10, SV11, SV12, SV13, SV14, SV15, SV_ALL):
             cmd = ch_i
         else:
-            return  # invalid channel -> do nothing
+            return
 
         a = self.__clamp(int(angle), -1, 200) & 0xFF
         self.__write_u16be(((int(cmd) & 0xFF) << 8) | a)
@@ -321,24 +327,8 @@ class iKB1z:
     def ADC(self, adc_ch, settle_ms=0):
         """
         ADC read.
-
-        Supported input styles:
-          1) ADC(0..7)            : channel index style
-          2) ADC(ADC0..ADC7)      : command byte style
-          else -> return -1
-
-        settle_ms:
-          Optional delay between command write and 16-bit read.
-          Some devices need a short conversion time before data is ready.
-
-        Protocol (MakeCode):
-          write ADC_CH (UInt8)
-          read  UInt16BE
-
-        Implementation detail:
-          Some firmwares may accept alternative framing, so we try:
-            A) write 1 byte cmd, then read 2 bytes
-            B) write 2 bytes (cmd<<8), then read 2 bytes
+        adc_ch: 0..7 or ADC0..ADC7
+        settle_ms: milliseconds (ms). On non-micro:bit, converted to seconds for sleep().
         """
         if not self.__present():
             return -1
@@ -346,44 +336,38 @@ class iKB1z:
         cmd_table = [ADC0, ADC1, ADC2, ADC3, ADC4, ADC5, ADC6, ADC7]
         x = int(adc_ch)
 
-        # 1) Channel index style
         if 0 <= x <= 7:
             cmd = cmd_table[x]
-        # 2) Command byte style
         elif x in cmd_table:
             cmd = x
-        # 3) Invalid
         else:
             return -1
 
-        # Method A: write cmd as 1 byte, then read 2 bytes
-        if self.__write_u8(cmd, repeat=False):
+        def _settle():
             if settle_ms > 0:
-                sleep(int(settle_ms))
+                if self.IsMicroBit:
+                    sleep(int(settle_ms))                 # ms
+                else:
+                    sleep(float(settle_ms) / 1000.0)      # seconds
+
+        # Method A: write 1 byte cmd, then read 2 bytes
+        if self.__write_u8(cmd, repeat=False):
+            _settle()
             v = self.__read_u16be(repeat=False)
             if v != -1:
                 return v
 
-        # Method B: write cmd in high byte (2 bytes), then read 2 bytes
+        # Method B: write 2 bytes (cmd<<8), then read 2 bytes
         if self.__write_u16be((int(cmd) << 8) | 0x00, repeat=False):
-            if settle_ms > 0:
-                sleep(int(settle_ms))
+            _settle()
             return self.__read_u16be(repeat=False)
 
         return -1
 
     def Motor(self, direction, speed):
         """
-        Motor group control (both motors at the same speed).
-
-        direction:
-          FORWARD (0) or BACKWARD (1)
-        speed:
-          0..100
-
-        Protocol:
-          Forward : write (0x23<<8) | speed
-          Backward: write (0x23<<8) | (256 - speed)
+        Motor group control (both motors at same speed).
+        speed: 0..100
         """
         spd = self.__clamp(int(speed), 0, 100)
         if int(direction) == FORWARD:
@@ -394,19 +378,7 @@ class iKB1z:
     def Motor2(self, direction, speed1, speed2):
         """
         Motor dual control (M1 and M2 independently).
-
-        direction:
-          FORWARD (0) or BACKWARD (1)
-        speed1/speed2:
-          0..100 for M1 and M2
-
-        Protocol:
-          Forward :
-            write (0x21<<8) | speed1
-            write (0x22<<8) | speed2
-          Backward:
-            write (0x21<<8) | (256 - speed1)
-            write (0x22<<8) | (256 - speed2)
+        speed1/speed2: 0..100
         """
         spd1 = self.__clamp(int(speed1), 0, 100)
         spd2 = self.__clamp(int(speed2), 0, 100)
@@ -418,26 +390,14 @@ class iKB1z:
             self.__write_u16be((0x22 << 8) | ((256 - spd2) & 0xFF))
 
     def Reset(self):
-        """
-        Reset command (protocol-defined).
-        MakeCode writes 0 as a single byte.
-        """
+        """Reset command (protocol-defined). MakeCode writes 0 as a single byte."""
         self.__write_u8(0)
 
     def SetMotor(self, channel, direction, speed):
         """
         Per-channel motor control.
-
-        channel:
-          M1, M2, M3, M4, M12, M_ALL (command byte for high byte)
-        direction:
-          FORWARD or BACKWARD
-        speed:
-          0..100
-
-        Protocol:
-          Forward : write (channel<<8) | speed
-          Backward: write (channel<<8) | (256 - speed)
+        channel: M1, M2, M3, M4, M12, M_ALL
+        speed: 0..100
         """
         ch = int(channel) & 0xFF
         spd = self.__clamp(int(speed), 0, 100)
@@ -446,18 +406,8 @@ class iKB1z:
 
     def Spin(self, spin_dir, speed):
         """
-        Spin in place (motors in opposite directions).
-
-        spin_dir:
-          SPIN_LEFT or SPIN_RIGHT
-        speed:
-          0..100
-
-        Protocol:
-          Left:
-            M1 = speed, M2 = 256 - speed
-          Right:
-            M2 = speed, M1 = 256 - speed
+        Spin in place (motors opposite directions).
+        speed: 0..100
         """
         spd = self.__clamp(int(speed), 0, 100) & 0xFF
         rev = (256 - spd) & 0xFF
@@ -470,16 +420,8 @@ class iKB1z:
 
     def Turn(self, turn_dir, speed):
         """
-        Turn (pivot) by stopping one motor and driving the other.
-
-        turn_dir:
-          TURN_LEFT or TURN_RIGHT
-        speed:
-          0..100
-
-        Protocol:
-          Left : M2 = speed, M1 = 0
-          Right: M1 = speed, M2 = 0
+        Pivot turn by stopping one motor and driving the other.
+        speed: 0..100
         """
         spd = self.__clamp(int(speed), 0, 100) & 0xFF
         if int(turn_dir) == TURN_LEFT:
@@ -492,13 +434,7 @@ class iKB1z:
     def MotorStop(self, ch):
         """
         Stop motor(s) by writing speed 0 to the chosen channel.
-
-        Accepts:
-          - M1/M2/M3/M4/M12/M_ALL command bytes
-          - or numeric shortcuts: 1,2,3,4,12
-
-        Protocol:
-          write (channel<<8) | 0
+        Accepts M1/M2/M3/M4/M12/M_ALL or numeric shortcuts 1,2,3,4,12
         """
         if ch == M1 or ch == 1:
             self.__write_u16be((M1 << 8) | 0)
@@ -516,98 +452,94 @@ class iKB1z:
     # ---------------------------
     # Public API (short movement helpers)
     # ---------------------------
-    # These are convenience wrappers around Motor/Motor2/Turn/Spin.
-    # If t_sec > 0, the robot runs for that duration (seconds).
-    # Note: these functions do not auto-stop at the end; call ao() if needed.
+    # Keep sleep behavior "as before": micro:bit uses ms, others use seconds.
 
     def fd(self, spd, t_sec=0):
         """Move forward at spd (%). Optional duration in seconds."""
         self.Motor(FORWARD, spd)
         if t_sec > 0:
             if self.IsMicroBit:
-                sleep(t_sec * 1000)
+                sleep(int(float(t_sec) * 1000))
             else:
-                sleep(t_sec)
+                sleep(float(t_sec))
 
     def fd2(self, spd1, spd2, t_sec=0):
         """Move forward with independent left/right speeds (%). Optional duration in seconds."""
         self.Motor2(FORWARD, spd1, spd2)
         if t_sec > 0:
             if self.IsMicroBit:
-                sleep(t_sec * 1000)
+                sleep(int(float(t_sec) * 1000))
             else:
-                sleep(t_sec)
+                sleep(float(t_sec))
 
     def bk(self, spd, t_sec=0):
         """Move backward at spd (%). Optional duration in seconds."""
         self.Motor(BACKWARD, spd)
         if t_sec > 0:
             if self.IsMicroBit:
-                sleep(t_sec * 1000)
+                sleep(int(float(t_sec) * 1000))
             else:
-                sleep(t_sec)
+                sleep(float(t_sec))
 
     def bk2(self, spd1, spd2, t_sec=0):
         """Move backward with independent left/right speeds (%). Optional duration in seconds."""
         self.Motor2(BACKWARD, spd1, spd2)
         if t_sec > 0:
             if self.IsMicroBit:
-                sleep(t_sec * 1000)
+                sleep(int(float(t_sec) * 1000))
             else:
-                sleep(t_sec)
+                sleep(float(t_sec))
 
     def sl(self, spd, t_sec=0):
-        """Spin left (in-place rotation) at spd (%). Optional duration in seconds."""
+        """Spin left at spd (%). Optional duration in seconds."""
         self.Spin(SPIN_LEFT, spd)
         if t_sec > 0:
             if self.IsMicroBit:
-                sleep(t_sec * 1000)
+                sleep(int(float(t_sec) * 1000))
             else:
-                sleep(t_sec)
+                sleep(float(t_sec))
 
     def sr(self, spd, t_sec=0):
-        """Spin right (in-place rotation) at spd (%). Optional duration in seconds."""
+        """Spin right at spd (%). Optional duration in seconds."""
         self.Spin(SPIN_RIGHT, spd)
         if t_sec > 0:
             if self.IsMicroBit:
-                sleep(t_sec * 1000)
+                sleep(int(float(t_sec) * 1000))
             else:
-                sleep(t_sec)
+                sleep(float(t_sec))
 
     def tl(self, spd, t_sec=0):
-        """Turn left (pivot turn) at spd (%). Optional duration in seconds."""
+        """Turn left (pivot) at spd (%). Optional duration in seconds."""
         self.Turn(TURN_LEFT, spd)
         if t_sec > 0:
             if self.IsMicroBit:
-                sleep(t_sec * 1000)
+                sleep(int(float(t_sec) * 1000))
             else:
-                sleep(t_sec)
+                sleep(float(t_sec))
 
     def tr(self, spd, t_sec=0):
-        """Turn right (pivot turn) at spd (%). Optional duration in seconds."""
+        """Turn right (pivot) at spd (%). Optional duration in seconds."""
         self.Turn(TURN_RIGHT, spd)
         if t_sec > 0:
             if self.IsMicroBit:
-                sleep(t_sec * 1000)
+                sleep(int(float(t_sec) * 1000))
             else:
-                sleep(t_sec)
+                sleep(float(t_sec))
 
     def ao(self, t_sec=0):
         """All stop (stop all motors). Optional wait time in seconds."""
         self.MotorStop(M_ALL)
         if t_sec > 0:
             if self.IsMicroBit:
-                sleep(t_sec * 1000)
+                sleep(int(float(t_sec) * 1000))
             else:
-                sleep(t_sec)
+                sleep(float(t_sec))
 
     # ---------------------------
     # Public API (serial bridge helpers)
     # ---------------------------
     def SerialAvailable(self):
         """
-        Query serial RX buffer availability via the board's serial bridge.
-
         Protocol:
           write 0x0001 (UInt16BE)
           read  UInt8
@@ -620,8 +552,6 @@ class iKB1z:
 
     def SerialRead(self):
         """
-        Read one byte from the board's serial bridge RX buffer.
-
         Protocol:
           write 0x0002 (UInt16BE)
           read  UInt8
@@ -634,14 +564,6 @@ class iKB1z:
     def SetUartBaud(self, baudrate):
         """
         Map baud rate to a small type code used by the serial bridge header (0x04 | type).
-
-        Supported:
-          2400   -> type 0
-          9600   -> type 1
-          57600  -> type 2
-          115200 -> type 3
-
-        Any other value defaults to type 0.
         """
         self.UART_BAUD_TYPE = 0
         if baudrate == 2400:
@@ -653,7 +575,7 @@ class iKB1z:
         elif baudrate == 115200:
             self.UART_BAUD_TYPE = 3
 
-    # SerialWrite() is currently disabled (commented out).
+    # SerialWrite() remains disabled (commented out)ใ
     # Keep this section as reference if you re-enable it later.
     #
     # def SerialWrite(self, buf, chunk_size=16):
